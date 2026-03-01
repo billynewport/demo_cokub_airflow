@@ -22,12 +22,16 @@ from airflow.providers.cncf.kubernetes.operators.pod import KubernetesPodOperato
 # Airflow 3.x: Standard operators moved to airflow.providers.standard package
 from airflow.providers.standard.operators.empty import EmptyOperator
 from airflow.providers.standard.operators.python import PythonOperator, BranchPythonOperator
+from airflow.providers.standard.sensors.python import PythonSensor
 from airflow.providers.standard.sensors.external_task import ExternalTaskSensor
 from airflow.providers.standard.operators.trigger_dagrun import TriggerDagRunOperator
 import json
 import os
 import logging
 import base64
+import re
+import urllib.request
+import urllib.error
 from kubernetes import client, config
 from kubernetes.client import models as k8s
 from typing import Optional, Union, TypedDict, NotRequired, List, Dict
@@ -320,6 +324,8 @@ class PlatformConfig(TypedDict):
     merge_db_query: NotRequired[str]
     git_credential_secret_name: str
     git_credential_secret_type: str
+    git_repo_type: str
+    git_repo_url: str
     git_repo_owner: str
     git_repo_repo_name: str
     git_repo_branch: str
@@ -337,6 +343,7 @@ class PlatformConfig(TypedDict):
 class StreamConfig(TypedDict):
     stream_key: str
     schedule_string: str
+    trigger_config: NotRequired[Dict]
     store_name: str
     ingestion_type: NotRequired[str]
     source_credential_secret_name: NotRequired[str]
@@ -423,7 +430,7 @@ merge_task = KubernetesPodOperator(
     task_id='infrastructure_merge_task',
     name='demo-psp-infra-merge',
     namespace='demo-cokub',
-    image='registry.gitlab.com/datasurface-inc/datasurface/datasurface:v1.1.0',
+    image='registry.gitlab.com/datasurface-inc/datasurface/datasurface:v1.2.2',
     cmds=['/bin/bash'],
     arguments=[
         '-c',
@@ -439,6 +446,8 @@ merge_task = KubernetesPodOperator(
         # Capture both stdout and stderr to make validation errors visible in Airflow logs
         if python -m datasurface.cmd.platform handleModelMerge \\
           --git-repo-path "/cache/git-cache" \\
+          --git-repo-type "github" \\
+          --git-repo-url "https://github.com" \\
           --git-repo-owner "billynewport" \\
           --git-repo-name "demo_cokub_model" \\
           --git-repo-branch "main" \\
@@ -526,10 +535,127 @@ def create_ingestion_stream_dag(platform_config: PlatformConfig, stream_config: 
     platform_name = platform_config['platform_name']
     stream_key = stream_config['stream_key']
     schedule_string = stream_config['schedule_string']
+    trigger_config = stream_config.get('trigger_config', {})
     tag_list = stream_config.get('tags', [])
 
     # Default arguments for the DAG
     default_args = INGESTION_DAG_DEFAULT_ARGS
+
+    def _default_truthy(v):
+        return v not in (0, '0', '', None, False)
+
+    def _eval_success_condition(value, condition):
+        if condition is None or str(condition).strip() == '':
+            return _default_truthy(value)
+        cond = str(condition).strip()
+        for op in ('>=', '<=', '==', '!=', '>', '<'):
+            if cond.startswith(op):
+                rhs_raw = cond[len(op):].strip()
+                try:
+                    if rhs_raw.startswith("'") and rhs_raw.endswith("'"):
+                        rhs = rhs_raw[1:-1]
+                    elif rhs_raw.startswith('"') and rhs_raw.endswith('"'):
+                        rhs = rhs_raw[1:-1]
+                    elif '.' in rhs_raw:
+                        rhs = float(rhs_raw)
+                    else:
+                        rhs = int(rhs_raw)
+                except ValueError:
+                    rhs = rhs_raw
+                if op == '>=':
+                    return value >= rhs
+                if op == '<=':
+                    return value <= rhs
+                if op == '==':
+                    return value == rhs
+                if op == '!=':
+                    return value != rhs
+                if op == '>':
+                    return value > rhs
+                if op == '<':
+                    return value < rhs
+        return _default_truthy(value)
+
+    def _check_sensor_trigger():
+        tcfg = trigger_config or {}
+        ttype = tcfg.get('type')
+        if ttype == 'FileExistsTrigger':
+            filepath = tcfg.get('filepath')
+            return bool(filepath and os.path.exists(filepath))
+        if ttype == 'HttpReadyTrigger':
+            endpoint = tcfg.get('endpoint')
+            method = tcfg.get('method', 'GET')
+            headers = tcfg.get('headers') or {}
+            expected = int(tcfg.get('expected_status', 200))
+            response_check = tcfg.get('response_check')
+            if not endpoint:
+                return False
+            req = urllib.request.Request(endpoint, method=method, headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    if resp.status != expected:
+                        return False
+                    if response_check:
+                        body = resp.read().decode('utf-8', errors='replace')
+                        if str(response_check).startswith('re:'):
+                            return re.search(str(response_check)[3:], body) is not None
+                        return str(response_check) in body
+                    return True
+            except urllib.error.URLError:
+                return False
+        if ttype == 'SqlConditionTrigger':
+            cred_name = tcfg.get('credential_secret_name')
+            if not cred_name:
+                return False
+            user = os.getenv(f"{cred_name}_USER")
+            password = os.getenv(f"{cred_name}_PASSWORD")
+            if not user or not password:
+                return False
+            engine = create_database_connection(
+                tcfg.get('db_driver'),
+                user,
+                password,
+                tcfg.get('db_hostname'),
+                int(tcfg.get('db_port')),
+                tcfg.get('db_database'),
+                tcfg.get('db_query')
+            )
+            try:
+                with engine.begin() as conn:
+                    result = conn.execute(text(tcfg.get('sql')))
+                    row = result.fetchone()
+                    first_cell = row[0] if row is not None and len(row) > 0 else None
+                    return _eval_success_condition(first_cell, tcfg.get('success_condition'))
+            finally:
+                engine.dispose()
+        if ttype == 'CloudObjectTrigger':
+            local_base = tcfg.get('local_base_path')
+            key = tcfg.get('key')
+            if local_base and key:
+                return os.path.exists(os.path.join(local_base, key))
+            bucket = tcfg.get('bucket')
+            if not bucket or not key:
+                return False
+            try:
+                import boto3
+                s3_kwargs = {}
+                if tcfg.get('aws_region'):
+                    s3_kwargs['region_name'] = tcfg.get('aws_region')
+                if tcfg.get('s3_endpoint_url'):
+                    s3_kwargs['endpoint_url'] = tcfg.get('s3_endpoint_url')
+                cred_name = tcfg.get('credential_secret_name')
+                if cred_name:
+                    access_key = os.getenv(f"{cred_name}_API_KEY")
+                    secret_key = os.getenv(f"{cred_name}_API_SECRET")
+                    if access_key and secret_key:
+                        s3_kwargs['aws_access_key_id'] = access_key
+                        s3_kwargs['aws_secret_access_key'] = secret_key
+                client_s3 = boto3.client('s3', **s3_kwargs)
+                client_s3.head_object(Bucket=bucket, Key=key)
+                return True
+            except Exception:
+                return False
+        return True
 
     # Create the DAG
     dag = DAG(
@@ -548,6 +674,11 @@ def create_ingestion_stream_dag(platform_config: PlatformConfig, stream_config: 
 
     # Source database credentials for SQL snapshot ingestion (only if different from merge store)
     maybe_add_source_db_env(env_vars, platform_config, stream_config)
+    # Trigger-specific credential injection for sensor execution if needed
+    t_cred_name = trigger_config.get('credential_secret_name')
+    t_cred_type = trigger_config.get('credential_secret_type')
+    if t_cred_name and t_cred_type:
+        env_vars.extend(build_env_vars_for_credential(t_cred_name, t_cred_type))
 
     # Function to determine next action based on job return code
     def determine_next_action(**context):
@@ -571,6 +702,8 @@ def create_ingestion_stream_dag(platform_config: PlatformConfig, stream_config: 
         '--store-name', stream_config['store_name'],
         '--operation', 'snapshot-merge',
         '--git-repo-path', '/cache/git-cache',  # Use cache mount path
+        '--git-repo-type', platform_config['git_repo_type'],
+        '--git-repo-url', platform_config['git_repo_url'],
         '--git-repo-owner', platform_config['git_repo_owner'],
         '--git-repo-name', platform_config['git_repo_repo_name'],
         '--git-repo-branch', platform_config['git_repo_branch'],
@@ -613,6 +746,19 @@ def create_ingestion_stream_dag(platform_config: PlatformConfig, stream_config: 
         weight_rule='absolute',
         do_xcom_push=False,
     )
+
+    # Sensor gate for condition-based triggers
+    sensor_task = None
+    ttype = trigger_config.get('type')
+    if ttype in ('SqlConditionTrigger', 'FileExistsTrigger', 'HttpReadyTrigger', 'CloudObjectTrigger'):
+        sensor_task = PythonSensor(
+            task_id='wait_for_sensor_trigger',
+            python_callable=_check_sensor_trigger,
+            mode=trigger_config.get('mode', 'reschedule'),
+            timeout=int(trigger_config.get('timeout', 3600)),
+            poke_interval=int(trigger_config.get('poke_interval', 60)),
+            dag=dag
+        )
 
     # Branch operator
     branch = BranchPythonOperator(
@@ -666,6 +812,8 @@ def create_ingestion_stream_dag(platform_config: PlatformConfig, stream_config: 
     )
 
     # Set up dependencies
+    if sensor_task:
+        sensor_task >> job
     job >> branch
     branch >> [reschedule, wait]
     [reschedule, wait] >> cleanup_task
@@ -977,53 +1125,6 @@ def choose_next_action_from_log(content, strict: bool):
     return 'wait_for_trigger'
 
 
-def set_dt_batch_id_xcom(**context):
-    """Read reset task logs, extract batch id, and push to XCom.
-    
-    Airflow 3.x: Uses XCom instead of Variables since direct database access
-    is restricted from tasks. XCom is the recommended way to pass data between tasks.
-    """
-    dag_id = context['dag'].dag_id
-    run_id = context['dag_run'].run_id
-    ti = context['ti']  # TaskInstance for XCom push
-    content = read_latest_task_log(dag_id, run_id, 'datatransformer_reset_batch')
-    if not content:
-        raise Exception("No logs found for datatransformer_reset_batch; cannot extract batch id")
-    import re
-    match = re.search(r'DATASURFACE_DT_BATCH_ID=(\d+)', content)
-    if not match:
-        raise Exception("DATASURFACE_DT_BATCH_ID not found in reset-batch logs")
-    batch_id = int(match.group(1))
-    # Push batch_id to XCom for downstream tasks
-    ti.xcom_push(key='dt_batch_id', value=batch_id)
-    return batch_id
-
-
-def validate_dt_batch_id_xcom(**context):
-    """Validate the XCom batch id exists; raise clear error if missing.
-    
-    Airflow 3.x: Uses XCom instead of Variables.
-    """
-    ti = context['ti']
-    # Pull batch_id from the extract task
-    batch_id = ti.xcom_pull(task_ids='extract_dt_batch_id', key='dt_batch_id')
-    if batch_id is None:
-        raise Exception("Batch id not found in XCom from extract_dt_batch_id task")
-    if not isinstance(batch_id, int):
-        raise Exception(f"Invalid batch id value: {batch_id}")
-    return batch_id
-
-
-# Legacy Variable-based functions kept for reference (Airflow 2.x compatibility)
-# These are not used in Airflow 3.x due to database access restrictions
-def set_dt_batch_id_variable(**context):
-    """DEPRECATED in Airflow 3.x - use set_dt_batch_id_xcom instead."""
-    raise NotImplementedError("Variable access from tasks is not supported in Airflow 3.x. Use XCom instead.")
-
-
-def validate_dt_batch_id_variable(**context):
-    """DEPRECATED in Airflow 3.x - use validate_dt_batch_id_xcom instead."""
-    raise NotImplementedError("Variable access from tasks is not supported in Airflow 3.x. Use XCom instead.")
 
 
 # Merge env var helpers (for clearer messages and consistency)
@@ -1729,69 +1830,7 @@ def create_datatransformer_execution_dag(platform_config: PlatformConfig, dt_con
     # Git cache mounts
     _vols, _mounts = git_cache_mounts(platform_config.get('git_cache_enabled'))
 
-    # Reset-batch task (runs before the DataTransformer job) using merge credentials only
-    reset_batch_task = build_pod_operator(
-        task_id='datatransformer_reset_batch',
-        name=f"{platform_name}-{workspace_name.replace('_', '-')}-dt-reset-batch",
-        namespace=platform_config['namespace_name'],
-        image=platform_config['datasurface_docker_image'],
-        cmds=['python', '-m', 'datasurface.platforms.yellow.transformerjob'],
-        arguments=[
-            '--platform-name', platform_config['original_platform_name'],
-            '--workspace-name', workspace_name,
-            '--operation', 'reset-batch',
-            '--working-folder', '/workspace/datatransformer',
-            '--git-repo-path', '/cache/git-cache',
-            '--git-repo-owner', platform_config['git_repo_owner'],
-            '--git-repo-name', platform_config['git_repo_repo_name'],
-            '--git-repo-branch', platform_config['git_repo_branch'],
-            '--git-platform-repo-credential-name', platform_config['git_credential_name'],
-            '--rte-name', 'demo',
-            '--max-cache-age-minutes', str(platform_config['git_cache_max_age_minutes'])
-        ] + (['--git-release-selector-hex', platform_config['git_release_selector']] if platform_config.get('git_release_selector') else []) \
-          + (['--use-git-cache'] if platform_config.get('git_cache_enabled') else []),
-        env_vars=infra_env_vars,
-        image_pull_policy='IfNotPresent',
-        volumes=_vols + [
-            k8s.V1Volume(
-                name='datatransformer-workspace',
-                empty_dir=k8s.V1EmptyDirVolumeSource()
-            )
-        ],
-        volume_mounts=_mounts + [
-            k8s.V1VolumeMount(
-                name='datatransformer-workspace',
-                mount_path='/workspace/datatransformer',
-                read_only=False
-            )
-        ],
-        resources=pod_resources_from_limits(
-            dt_config.get('reset_job_limits', dt_config.get('job_limits', {})),
-            {'requested_memory': '512Mi', 'requested_cpu': '200m', 'limits_memory': '2Gi', 'limits_cpu': '1000m'}
-        ),
-        dag=dag,
-        priority_weight=dt_config.get('priority', 0),
-        weight_rule='absolute',
-        do_xcom_push=False,
-    )
-
-    # DataTransformer batch id extractor (reads reset task logs)
-    # Airflow 3.x: provide_context removed - context always provided
-    batch_id_extractor = PythonOperator(
-        task_id='extract_dt_batch_id',
-        python_callable=set_dt_batch_id_xcom,
-        dag=dag
-    )
-
-    # Airflow 3.x: provide_context removed - context always provided
-    batch_id_validator = PythonOperator(
-        task_id='validate_dt_batch_id',
-        python_callable=validate_dt_batch_id_xcom,
-        dag=dag
-    )
-
-    # DataTransformer job
-    # Airflow 3.x: Use XCom for batch_id instead of Variable (database access restricted)
+    # DataTransformer job - handles its own batch reset internally
     # Use dbt-specific docker image if code_artifact_type is 'dbt', otherwise use default datasurface image
     dt_docker_image = dt_config.get('docker_image', platform_config['datasurface_docker_image'])
     datatransformer_job = build_pod_operator(
@@ -1805,8 +1844,9 @@ def create_datatransformer_execution_dag(platform_config: PlatformConfig, dt_con
             '--workspace-name', workspace_name,
             '--operation', 'run-datatransformer',
             '--working-folder', '/workspace/datatransformer',
-            '--batch-id', "{{ ti.xcom_pull(task_ids='extract_dt_batch_id', key='dt_batch_id') }}",
             '--git-repo-path', '/cache/git-cache',  # Use cache mount path
+            '--git-repo-type', platform_config['git_repo_type'],
+            '--git-repo-url', platform_config['git_repo_url'],
             '--git-repo-owner', platform_config['git_repo_owner'],
             '--git-repo-name', platform_config['git_repo_repo_name'],
             '--git-repo-branch', platform_config['git_repo_branch'],
@@ -1852,6 +1892,8 @@ def create_datatransformer_execution_dag(platform_config: PlatformConfig, dt_con
             '--operation', 'snapshot-merge',
             '--store-name', output_datastore_name,
             '--git-repo-path', '/cache/git-cache',  # Use cache mount path
+            '--git-repo-type', platform_config['git_repo_type'],
+            '--git-repo-url', platform_config['git_repo_url'],
             '--git-repo-owner', platform_config['git_repo_owner'],
             '--git-repo-name', platform_config['git_repo_repo_name'],
             '--git-repo-branch', platform_config['git_repo_branch'],
@@ -1931,9 +1973,9 @@ def create_datatransformer_execution_dag(platform_config: PlatformConfig, dt_con
     # Define task dependencies
     if sensors:
         start_task >> sensors
-        sensors >> reset_batch_task >> batch_id_extractor >> batch_id_validator >> datatransformer_job
+        sensors >> datatransformer_job
     else:
-        start_task >> reset_batch_task >> batch_id_extractor >> batch_id_validator >> datatransformer_job
+        start_task >> datatransformer_job
 
     # Sequential execution with proper failure handling:
     # - output_ingestion_job only runs if datatransformer_job succeeds (trigger_rule='all_success')
@@ -2178,6 +2220,8 @@ def create_dc_reconcile_dag(config: dict) -> DAG:
             '--psp', psp_name,
             '--data-container', data_container_name,
             '--git-repo-path', '/cache/git-cache',
+            '--git-repo-type', config['git_repo_type'],
+            '--git-repo-url', config['git_repo_url'],
             '--git-repo-owner', config['git_repo_owner'],
             '--git-repo-name', config['git_repo_repo_name'],
             '--git-repo-branch', config['git_repo_branch'],
@@ -2274,6 +2318,8 @@ def create_cqrs_execution_dag(config: dict) -> DAG:
             '--data-container-name', data_container_name,
             '--operation', 'cqrs-sync',
             '--git-repo-path', '/cache/git-cache',  # Use cache mount path
+            '--git-repo-type', config['git_repo_type'],
+            '--git-repo-url', config['git_repo_url'],
             '--git-repo-owner', config['git_repo_owner'],
             '--git-repo-name', config['git_repo_repo_name'],
             '--git-repo-branch', config['git_repo_branch'],
